@@ -1398,6 +1398,14 @@ pub fn run() {
 
                 crate::codex_egress_timezone::refresh_automatic_timezone_before_codex_launch()
                     .await;
+                if let Err(error) = crate::codex_config_consistency::reconcile_after_startup(
+                    &app_handle,
+                )
+                .await
+                {
+                    log::warn!("启动时 Codex 配置一致性对账失败: {error}");
+                }
+
                 match crate::codex_startup::launch_after_startup_reconciliation(
                     &state,
                     codex_takeover_restore_ready,
@@ -1414,14 +1422,6 @@ pub fn run() {
                     Err(error) => log::error!(
                         "Codex 启动门禁未通过，已阻止随 CCSwitchMulti 启动 Codex Desktop: {error}"
                     ),
-                }
-
-                if let Err(error) = crate::codex_config_consistency::reconcile_after_startup(
-                    &app_handle,
-                )
-                .await
-                {
-                    log::warn!("启动时 Codex 配置一致性对账失败: {error}");
                 }
 
                 // Periodic backup check (on startup)
