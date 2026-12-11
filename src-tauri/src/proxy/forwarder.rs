@@ -1457,16 +1457,26 @@ impl RequestForwarder {
             build_forward_attempt_providers_preserving_codex_router_context(
                 app_type, &providers, &body,
             );
-        let attempt_providers = route_attempt_providers
-            .iter()
-            .map(|provider| {
-                self.materialize_codex_forward_attempt_provider(app_type, provider, &body)
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| ForwardError {
-                error,
-                provider: route_attempt_providers.first().cloned(),
-            })?;
+        let mut attempt_providers = Vec::with_capacity(route_attempt_providers.len());
+        let mut first_resolution_error = None;
+        for provider in &route_attempt_providers {
+            match self.materialize_codex_forward_attempt_provider(app_type, provider, &body) {
+                Ok(provider) => attempt_providers.push(provider),
+                Err(error) => {
+                    log::debug!(
+                        "[{app_type_str}] Skipping candidate {} during route resolution: {error}",
+                        provider.id
+                    );
+                    first_resolution_error.get_or_insert_with(|| ForwardError {
+                        error,
+                        provider: Some(provider.clone()),
+                    });
+                }
+            }
+        }
+        if let Some(error) = first_resolution_error.filter(|_| attempt_providers.is_empty()) {
+            return Err(error);
+        }
         let attempt_providers = self
             .expand_codex_account_pool(app_type, &headers, attempt_providers)
             .await;
@@ -2311,8 +2321,8 @@ impl RequestForwarder {
             .settings_config
             .get("codexResolvedRouteId")
             .is_some();
-        let codex_router_configured =
-            matches!(app_type, AppType::Codex) && codex_provider_has_routing_config(provider);
+        let codex_router_configured = matches!(app_type, AppType::Codex)
+            && (provider_is_resolved_codex_route || codex_provider_has_routing_config(provider));
         let codex_router_provider = provider;
         let routed_provider = if matches!(app_type, AppType::Codex) {
             (!provider_is_resolved_codex_route)
@@ -2991,6 +3001,26 @@ impl RequestForwarder {
             }
             mapped_body
         };
+
+        // Codex desktop receipts can lack call_id; native HTTP requires one for
+        // tool outputs. Preserve these receipts as user context (upstream #9328).
+        if matches!(app_type, AppType::Codex | AppType::GrokBuild)
+            && super::providers::is_codex_responses_endpoint(endpoint)
+            && !super::providers::is_codex_remote_compact_endpoint(endpoint)
+            && !needs_transform
+            && !codex_responses_to_chat
+            && !codex_responses_to_messages
+            && !codex_responses_to_anthropic
+            && super::providers::codex_responses_http::normalize_call_id_less_tool_outputs(
+                provider,
+                &mut request_body,
+            )
+        {
+            log::debug!(
+                "[Codex] Normalized tool outputs without call_id for native Responses HTTP (provider={})",
+                provider.id
+            );
+        }
 
         // Native Responses passthrough to a strict third-party gateway (xAI):
         // flatten Codex's private `namespace`/plugin tool declarations into
@@ -9790,6 +9820,205 @@ mod tests {
             streaming_first_byte_timeout,
             capacity_retry_enabled: true,
             max_attempts: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_native_http_call_id_normalization_reaches_direct_and_routed_upstreams() {
+        for routed in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock native Responses upstream");
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let capture = tokio::spawn(capture_single_http_request(listener));
+            let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+            let mut target = test_provider_with_type(None);
+            target.settings_config = json!({
+                "base_url": base_url,
+                "auth": {"OPENAI_API_KEY": "mock-key"},
+                "modelCatalog": {"models": [{"model": "gpt-6.2-astra"}]},
+                "config": format!("base_url = \"{base_url}\"\nwire_api = \"responses\"\n")
+            });
+            target.meta = Some(ProviderMeta {
+                api_format: Some("openai_responses".to_string()),
+                ..Default::default()
+            });
+            forwarder
+                .router
+                .database()
+                .save_provider("codex", &target)
+                .unwrap();
+            let provider = if routed {
+                let mut router = test_provider_with_type(None);
+                router.id = "codex-multirouter".to_string();
+                router.settings_config = json!({
+                    "codexRouting": {
+                        "schemaVersion": 2,
+                        "enabled": true,
+                        "routes": [{
+                            "id": "native-http",
+                            "enabled": true,
+                            "targetProviderId": target.id,
+                            "modelSelection": {
+                                "mode": "include",
+                                "models": ["gpt-6.2-astra"]
+                            }
+                        }]
+                    }
+                });
+                router
+            } else {
+                target
+            };
+            let valid_output = json!({
+                "type": "function_call_output",
+                "call_id": "call_from_previous_response",
+                "output": "valid continuation"
+            });
+            let body = json!({
+                "model": "gpt-6.2-astra",
+                "stream": false,
+                "previous_response_id": "resp_previous",
+                "input": [
+                    {"type": "message", "role": "user", "content": "before"},
+                    {"type": "function_call_output", "output": "page context"},
+                    valid_output,
+                    {"type": "tool_search_output", "call_id": "search_1", "tools": []}
+                ]
+            });
+            forwarder
+                .forward_with_retry(
+                    &AppType::Codex,
+                    http::Method::POST,
+                    "/responses",
+                    body.clone(),
+                    HeaderMap::new(),
+                    Extensions::new(),
+                    vec![provider],
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("native HTTP forward (routed={routed}): {}", error.error)
+                });
+            let (headers, bytes) = capture.await.expect("capture upstream request");
+            assert!(headers.starts_with("POST /v1/responses "), "{headers}");
+            let captured: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                captured["input"][1],
+                json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "[tool_result without a matching tool_call]\npage context"
+                    }]
+                }),
+                "routed={routed}"
+            );
+            assert_eq!(captured["input"][0], body["input"][0]);
+            assert_eq!(captured["input"][2], valid_output);
+            assert_eq!(captured["input"][3], body["input"][3]);
+            assert_eq!(
+                captured["previous_response_id"],
+                body["previous_response_id"]
+            );
+            assert_eq!(captured["model"], body["model"]);
+            assert_eq!(body["input"][1]["type"], "function_call_output");
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_v2_failover_skips_router_without_requested_model() {
+        let body = json!({"model": "gpt-6.2-sol", "input": "test", "stream": false});
+        for unmatched_first in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock Responses upstream");
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let capture = tokio::spawn(capture_single_http_request(listener));
+            let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+
+            let mut target = test_provider_with_type(None);
+            target.id = "target".to_string();
+            target.settings_config = json!({
+                "base_url": base_url,
+                "auth": {"OPENAI_API_KEY": "mock-key"},
+                "modelCatalog": {"models": [{"model": "gpt-6.2-sol"}, {"model": "gpt-6-luna"}]},
+                "config": format!("base_url = \"{base_url}\"\nwire_api = \"responses\"\n")
+            });
+            target.meta = Some(ProviderMeta {
+                api_format: Some("openai_responses".to_string()),
+                ..Default::default()
+            });
+            forwarder
+                .router
+                .database()
+                .save_provider("codex", &target)
+                .unwrap();
+
+            let make_router = |id: &str, model: &str| {
+                let mut router = test_provider_with_type(None);
+                router.id = id.to_string();
+                router.settings_config = json!({
+                    "codexRouting": {
+                        "schemaVersion": 2,
+                        "enabled": true,
+                        "routes": [{
+                            "id": "route",
+                            "enabled": true,
+                            "targetProviderId": target.id,
+                            "modelSelection": {"mode": "include", "models": [model]},
+                            "matchPrefixes": ["gpt"]
+                        }]
+                    }
+                });
+                router
+            };
+            let unmatched = make_router("unmatched", "gpt-6-luna");
+            let matched = make_router("matched", "gpt-6.2-sol");
+            let error = forwarder
+                .forward_with_retry(
+                    &AppType::Codex,
+                    http::Method::POST,
+                    "/responses",
+                    body.clone(),
+                    HeaderMap::new(),
+                    Extensions::new(),
+                    vec![unmatched.clone()],
+                )
+                .await
+                .err()
+                .expect("a sole unmatched router must fail");
+            assert_eq!(error.provider.unwrap().id, "unmatched");
+            assert!(error.error.to_string().contains("did not resolve model"));
+
+            let providers = if unmatched_first {
+                vec![unmatched, matched]
+            } else {
+                vec![matched, unmatched]
+            };
+            let result = forwarder
+                .forward_with_retry(
+                    &AppType::Codex,
+                    http::Method::POST,
+                    "/responses",
+                    body.clone(),
+                    HeaderMap::new(),
+                    Extensions::new(),
+                    providers,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("valid router must still forward: {}", error.error));
+            assert_eq!(result.provider.id, "matched::route::route");
+            let (headers, bytes) = tokio::time::timeout(Duration::from_secs(5), capture)
+                .await
+                .expect("upstream request")
+                .expect("capture request");
+            assert!(headers.starts_with("POST /v1/responses "));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["model"],
+                body["model"]
+            );
         }
     }
 
