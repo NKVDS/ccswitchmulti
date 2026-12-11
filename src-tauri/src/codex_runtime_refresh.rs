@@ -853,17 +853,7 @@ async fn query_refresh_targets() -> Result<CodexRuntimeRefreshTargets, String> {
 
 #[cfg(target_os = "windows")]
 fn resolve_windows_codex_aumid() -> Option<String> {
-    let output = powershell_utf8_output(
-        r#"
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-Get-StartApps |
-  Where-Object { $_.AppID -match '^OpenAI\.Codex(?:\.Preview)?_.*!App$' } |
-  Select-Object -First 1 -ExpandProperty AppID
-"#,
-    )
-    .ok()?;
-    let aumid = output.lines().next()?.trim();
-    (!aumid.is_empty()).then(|| aumid.to_string())
+    crate::codex_desktop::resolve_windows_codex_aumid()
 }
 
 fn select_launch_target(
@@ -1063,33 +1053,10 @@ fn force_terminate_process(_pid: u32) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn launch_windows_aumid(aumid: &str) -> Result<(), String> {
-    use windows::core::HSTRING;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
-        COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Shell::{
-        ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
-    };
-
-    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-    let result = (|| -> Result<(), String> {
-        let manager: IApplicationActivationManager =
-            unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) }
-                .map_err(|error| format!("codex_aumid_activation_manager_failed: {error}"))?;
-        let arguments = HSTRING::from(format!(
-            "--remote-debugging-port={} --remote-allow-origins=http://127.0.0.1:{}",
-            crate::codex_desktop::DEFAULT_CODEX_DEBUG_PORT,
-            crate::codex_desktop::DEFAULT_CODEX_DEBUG_PORT
-        ));
-        unsafe { manager.ActivateApplication(&HSTRING::from(aumid), &arguments, AO_NONE) }
-            .map(|_| ())
-            .map_err(|error| format!("codex_aumid_activation_failed: {error}"))
-    })();
-    if initialized {
-        unsafe { CoUninitialize() };
-    }
-    result
+    crate::codex_desktop::launch_windows_aumid_with_debug_port(
+        aumid,
+        crate::codex_desktop::DEFAULT_CODEX_DEBUG_PORT,
+    )
 }
 
 fn launch_codex_target(target: &CodexRuntimeLaunchTarget) -> Result<(), String> {

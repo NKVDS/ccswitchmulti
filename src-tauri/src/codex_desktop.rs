@@ -1172,6 +1172,114 @@ fn app_server_module_client_discovery_core_script() -> &'static str {
 "#
 }
 
+/// Rspack ESM bundles (`Codex 26.1209+`) expose cached modules on `__webpack_require__.c`
+/// instead of predictable Vite chunk filenames (`rpc-*.js`, `app-server-manager-signals-*.js`),
+/// while React Fibers hold immutable Cap'n Web `RpcStub` proxies. Discover `localThreadCatalog`
+/// and `AppServerManager` prototypes safely from the module cache without mutating `RpcStub`s.
+fn rspack_module_discovery_core_script() -> &'static str {
+    r#"
+  const isCapnWebRpcStub = (value) => {
+    if (!value || (typeof value !== "object" && typeof value !== "function")) return false;
+    try {
+      const proto = Object.getPrototypeOf(value);
+      if (proto && typeof proto.dup === "function" && typeof proto.onRpcBroken === "function") return true;
+      if (typeof value.then === "function" && Object.keys(value).length === 0) return true;
+    } catch {
+      return true;
+    }
+    return false;
+  };
+  const wrapSendRequestFn = (original, boundTarget) => async function ccSwitchPatchedSendRequest(method, params, ...rest) {
+    const normalizedParams = normalizeAppServerRequestParams(method, params);
+    const actualMethod = appServerMethod(method, params);
+    const invoke = (nextParams) => boundTarget
+      ? original.call(boundTarget, method, nextParams, ...rest)
+      : original.apply(this, [method, nextParams, ...rest]);
+    try {
+      const result = await invoke(normalizedParams);
+      return patchAppServerResult(actualMethod, result);
+    } catch (error) {
+      if (!isGuardianV2FeatureTomlError(error)) throw error;
+      const fallbackParams = guardianV2FallbackRequestParams(method, normalizedParams);
+      if (fallbackParams === normalizedParams) throw error;
+      state.guardianV2FallbackCount = (state.guardianV2FallbackCount || 0) + 1;
+      const result = await invoke(fallbackParams);
+      return patchAppServerResult(actualMethod, result);
+    }
+  };
+  const looksLikeAppServerPrototype = (proto) => {
+    try {
+      return Boolean(
+        proto
+        && typeof proto === "object"
+        && !isCapnWebRpcStub(proto)
+        && typeof proto.sendRequest === "function"
+        && typeof proto.supportsPaginatedThreadHistory === "function"
+        && typeof proto.refreshRecentConversations === "function"
+      );
+    } catch {
+      return false;
+    }
+  };
+  const findRspackLocalThreadCatalog = (cache) => {
+    if (!cache || typeof cache !== "object") return null;
+    for (const entry of Object.values(cache)) {
+      const exp = entry?.exports;
+      if (!exp || typeof exp !== "object" || isCapnWebRpcStub(exp)) continue;
+      try {
+        if ("appServices" in exp || "localThreadCatalog" in exp) {
+          const initialized = exp?.appServices?.localThreadCatalog;
+          if (initialized && typeof initialized.requestStartupSync === "function") return initialized;
+          for (const root of Object.values(exp)) {
+            if (!root || (typeof root !== "object" && typeof root !== "function") || isCapnWebRpcStub(root)) continue;
+            const catalog = root.localThreadCatalog;
+            if (catalog && typeof catalog.requestStartupSync === "function") return catalog;
+          }
+        }
+      } catch {}
+    }
+    return null;
+  };
+  const patchRequestClientPrototype = (proto) => {
+    if (!looksLikeAppServerPrototype(proto)) return false;
+    if (!appServerRequestClientNeedsPatch(proto)) return true;
+    try {
+      const original = proto.__ccSwitchOriginalSendRequest || proto.sendRequest;
+      proto.__ccSwitchOriginalSendRequest = original;
+      proto.sendRequest = wrapSendRequestFn(original, null);
+      proto.__ccSwitchModelRequestPatch = appServerRequestPatchVersion;
+      return true;
+    } catch (error) {
+      recordFailure(error);
+      return false;
+    }
+  };
+  const patchRspackAppServerClients = (cache) => {
+    if (!cache || typeof cache !== "object") return 0;
+    let patched = 0;
+    for (const entry of Object.values(cache)) {
+      const exp = entry?.exports;
+      if (!exp || typeof exp !== "object" || isCapnWebRpcStub(exp)) continue;
+      for (const candidate of Object.values(exp)) {
+        if (!candidate || isCapnWebRpcStub(candidate)) continue;
+        if (typeof candidate === "function" && looksLikeAppServerPrototype(candidate.prototype)) {
+          if (patchRequestClientPrototype(candidate.prototype)) patched += 1;
+        } else if (typeof candidate === "object") {
+          if (looksLikeAppServerRequestClient(candidate) && patchRequestClient(candidate)) patched += 1;
+          else if (typeof candidate.sendRequest !== "function" && typeof candidate.get === "function") {
+            try {
+              const got = candidate.get();
+              if (!isCapnWebRpcStub(got) && looksLikeAppServerRequestClient(got) && patchRequestClient(got)) patched += 1;
+            } catch {}
+          }
+        }
+      }
+    }
+    return patched;
+  };
+"#
+}
+
 /// 构造 renderer 注入脚本：触发新版本地历史目录同步，并修复模型白名单和缓存。
 fn build_model_picker_unlock_script(catalog: &CodexModelCatalogProjection) -> String {
     let payload = serde_json::to_string(catalog).unwrap_or_else(|_| "{}".to_string());
@@ -1179,6 +1287,7 @@ fn build_model_picker_unlock_script(catalog: &CodexModelCatalogProjection) -> St
     let guardian_v2_patch_core = guardian_v2_compatibility_patch_core_script();
     let request_normalization_core = app_server_request_normalization_core_script();
     let history_lineage_hydration_core = history_lineage_hydration_core_script();
+    let rspack_discovery_core = rspack_module_discovery_core_script();
     let module_client_discovery_core = app_server_module_client_discovery_core_script();
     format!(
         r#"
@@ -1215,7 +1324,6 @@ fn build_model_picker_unlock_script(catalog: &CodexModelCatalogProjection) -> St
 {guardian_v2_patch_core}
 {request_normalization_core}
 {history_lineage_hydration_core}
-{module_client_discovery_core}
   const patchStatsigConfig = (name, config, repairLegacyPollution = false) => {{
     const prepared = prepareStatsigDynamicConfig(name, config, repairLegacyPollution);
     config = prepared.config;
@@ -1304,6 +1412,25 @@ fn build_model_picker_unlock_script(catalog: &CodexModelCatalogProjection) -> St
     }}
     return await state.modulePromises.get(namePart);
   }};
+  const loadRspackRequire = async () => {{
+    if (state.rspackRequire) return state.rspackRequire;
+    if (!state.rspackRequirePromise) {{
+      state.rspackRequirePromise = Promise.resolve().then(async () => {{
+        const assetUrls = visibleAssetUrls().filter((url) => url.includes("/assets/") && url.split("?")[0].endsWith(".js"));
+        for (const url of assetUrls.slice().reverse()) {{
+          try {{
+            const module = await import(url);
+            if (typeof module?.__webpack_require__ === "function" && module.__webpack_require__.c) {{
+              state.rspackRequire = module.__webpack_require__;
+              return state.rspackRequire;
+            }}
+          }} catch {{}}
+        }}
+        return null;
+      }}).finally(() => {{ state.rspackRequirePromise = null; }});
+    }}
+    return await state.rspackRequirePromise;
+  }};
   const localCatalogFromModule = (module) => {{
     // 26.825+ exports both an unresolved RpcPromise (`appHost`) and the
     // initialized RpcStub (`appServices`). Prefer the initialized service;
@@ -1332,8 +1459,15 @@ fn build_model_picker_unlock_script(catalog: &CodexModelCatalogProjection) -> St
   const triggerLocalThreadCatalogSync = async () => {{
     if (state.historySyncPromise) return await state.historySyncPromise;
     state.historySyncPromise = Promise.resolve().then(async () => {{
-      const module = await loadAppModule("rpc-");
-      const catalog = localCatalogFromModule(module);
+      let catalog = null;
+      const rpcUrl = await assetUrl("rpc-");
+      if (rpcUrl) {{
+        const module = await loadAppModule("rpc-");
+        catalog = localCatalogFromModule(module);
+      }} else {{
+        const rspackRequire = await loadRspackRequire();
+        catalog = findRspackLocalThreadCatalog(rspackRequire?.c);
+      }}
       if (!catalog || typeof catalog.requestStartupSync !== "function") throw new Error("Codex App localThreadCatalog RPC service was not found");
 
       // 26.825+ exposes readStatus and can report a complete local catalog before
@@ -1408,27 +1542,14 @@ fn build_model_picker_unlock_script(catalog: &CodexModelCatalogProjection) -> St
     patchModelListResult(result);
     return result;
   }};
+{rspack_discovery_core}
   const patchRequestClient = (client) => {{
-    if (!client || typeof client.sendRequest !== "function") return false;
+    if (!client || typeof client.sendRequest !== "function" || isCapnWebRpcStub(client)) return false;
     if (!appServerRequestClientNeedsPatch(client)) return true;
     try {{
-      const original = client.__ccSwitchOriginalSendRequest || client.sendRequest.bind(client);
+      const original = client.__ccSwitchOriginalSendRequest || client.sendRequest;
       client.__ccSwitchOriginalSendRequest = original;
-      client.sendRequest = async function ccSwitchPatchedSendRequest(method, params, options) {{
-        const normalizedParams = normalizeAppServerRequestParams(method, params);
-        const actualMethod = appServerMethod(method, params);
-        try {{
-          const result = await original(method, normalizedParams, options);
-          return patchAppServerResult(actualMethod, result);
-        }} catch (error) {{
-          if (!isGuardianV2FeatureTomlError(error)) throw error;
-          const fallbackParams = guardianV2FallbackRequestParams(method, normalizedParams);
-          if (fallbackParams === normalizedParams) throw error;
-          state.guardianV2FallbackCount = (state.guardianV2FallbackCount || 0) + 1;
-          const result = await original(method, fallbackParams, options);
-          return patchAppServerResult(actualMethod, result);
-        }}
-      }};
+      client.sendRequest = wrapSendRequestFn(original, client);
       client.__ccSwitchModelRequestPatch = appServerRequestPatchVersion;
       return true;
     }} catch (error) {{
@@ -1438,9 +1559,11 @@ fn build_model_picker_unlock_script(catalog: &CodexModelCatalogProjection) -> St
       return false;
     }}
   }};
+{module_client_discovery_core}
   const looksLikeAppServerRequestClient = (value) => {{
     try {{
       return value
+        && !isCapnWebRpcStub(value)
         && typeof value.sendRequest === "function"
         && typeof value.getCompatibleThreadSortKey === "function"
         && typeof value.supportsPaginatedThreadHistory === "function";
@@ -1617,10 +1740,30 @@ fn build_model_picker_unlock_script(catalog: &CodexModelCatalogProjection) -> St
     const wallNow = Date.now();
     if (!state.appServerModuleRetryAt || wallNow >= state.appServerModuleRetryAt) {{
       try {{
-        const module = await loadAppModule("app-server-manager-signals-");
-        modulePatched = patchAppServerModuleClients(module);
+        const signalsUrl = await assetUrl("app-server-manager-signals-");
+        if (signalsUrl) {{
+          const module = await loadAppModule("app-server-manager-signals-");
+          modulePatched = patchAppServerModuleClients(module);
+        }} else {{
+          const rspackRequire = await loadRspackRequire();
+          if (rspackRequire?.c) {{
+            modulePatched = patchRspackAppServerClients(rspackRequire.c);
+          }}
+        }}
         patched += modulePatched;
-        state.appServerModuleRetryAt = 0;
+        if (modulePatched > 0) {{
+          state.appServerModuleRetryAt = 0;
+          state.reactRequestClientPatched = true;
+          state.historyQueryPatch = {{
+            ...(state.historyQueryPatch || {{}}),
+            patched: true,
+            clientCount: Math.max(state.historyQueryPatch?.clientCount || 0, modulePatched),
+            refreshRequested: Boolean(state.historyQueryRefreshCompleted),
+            lineageHydration: state.historyLineageHydration || null,
+          }};
+        }} else {{
+          state.appServerModuleRetryAt = wallNow + 30000;
+        }}
       }} catch (error) {{
         recordFailure(error);
         state.appServerModuleRetryAt = wallNow + 30000;
@@ -1758,6 +1901,31 @@ pub(crate) fn launch_codex_with_debug_port(
     }
     let launch_timezone =
         crate::codex_egress_timezone::resolve_launch_timezone(&crate::settings::get_settings());
+    #[cfg(target_os = "windows")]
+    {
+        if should_use_windows_aumid_launch(executable, launch_timezone.as_deref()) {
+            if let Some(aumid) = resolve_windows_codex_aumid_for_executable(executable) {
+                match launch_windows_aumid_with_debug_port(&aumid, debug_port) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        log::warn!(
+                            "Codex AUMID activation failed for {}; falling back to direct executable launch: {error}",
+                            executable.display()
+                        );
+                    }
+                }
+            } else {
+                log::warn!(
+                    "Codex AUMID was not found for MSIX executable {}; falling back to direct executable launch",
+                    executable.display()
+                );
+            }
+        } else if launch_timezone.is_some() && is_windows_msix_codex_executable(executable) {
+            log::warn!(
+                "Codex egress timezone injection is not supported through Windows MSIX AUMID activation; launching the MSIX executable directly"
+            );
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         if launch_timezone.is_none() {
@@ -1873,11 +2041,145 @@ pub(crate) fn detect_running_codex_main_process() -> Option<PathBuf> {
 
 /// 按常见安装位置寻找 Codex Desktop 可执行文件。
 pub(crate) fn resolve_codex_executable() -> Option<PathBuf> {
-    detect_running_codex_main_process()
-        .filter(|path| path.exists())
-        .and_then(|path| remember_codex_desktop_executable(&path).ok().or(Some(path)))
-        .or_else(read_remembered_codex_desktop_executable)
-        .or_else(find_platform_codex_executable)
+    if let Some(running) = detect_running_codex_main_process().filter(|path| path.exists()) {
+        return remember_codex_desktop_executable(&running)
+            .ok()
+            .or(Some(running));
+    }
+    let remembered = read_remembered_codex_desktop_executable();
+    if remembered
+        .as_deref()
+        .is_some_and(|path| !is_windows_msix_codex_executable(path))
+    {
+        return remembered;
+    }
+    prefer_platform_or_remembered_executable(remembered, find_platform_codex_executable())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_windows_msix_codex_executable(path: &Path) -> bool {
+    path.ancestors().any(|ancestor| {
+        ancestor
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with("OpenAI.Codex_") || name.starts_with("OpenAI.Codex.Preview_")
+            })
+    })
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_use_windows_aumid_launch(executable: &Path, launch_timezone: Option<&str>) -> bool {
+    launch_timezone.is_none() && is_windows_msix_codex_executable(executable)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn select_windows_codex_aumid_for_executable(
+    candidates: &[String],
+    executable: &Path,
+) -> Option<String> {
+    let wants_preview = executable.ancestors().any(|ancestor| {
+        ancestor
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("OpenAI.Codex.Preview_"))
+    });
+    let valid = candidates
+        .iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty() && value.starts_with("OpenAI.Codex") && value.ends_with("!App"))
+        .collect::<Vec<_>>();
+    if wants_preview {
+        if let Some(matched) = valid
+            .iter()
+            .find(|value| value.starts_with("OpenAI.Codex.Preview_"))
+        {
+            return Some((*matched).to_string());
+        }
+    } else if let Some(matched) = valid
+        .iter()
+        .find(|value| value.starts_with("OpenAI.Codex_"))
+    {
+        return Some((*matched).to_string());
+    }
+    valid.first().map(|value| (*value).to_string())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn prefer_platform_or_remembered_executable(
+    remembered: Option<PathBuf>,
+    platform: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match (remembered, platform) {
+        (Some(remembered_path), Some(platform_path))
+            if is_windows_msix_codex_executable(&remembered_path) =>
+        {
+            Some(platform_path)
+        }
+        (Some(remembered_path), _) => Some(remembered_path),
+        (None, platform) => platform,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_codex_aumid_candidates() -> Vec<String> {
+    powershell_json_string_list(
+        r#"
+Get-StartApps |
+  Where-Object { $_.AppID -match '^OpenAI\.Codex(?:\.Preview)?_.*!App$' } |
+  Select-Object -ExpandProperty AppID |
+  ConvertTo-Json -Compress
+"#,
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn resolve_windows_codex_aumid() -> Option<String> {
+    resolve_windows_codex_aumid_candidates()
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_codex_aumid_for_executable(executable: &Path) -> Option<String> {
+    let candidates = resolve_windows_codex_aumid_candidates();
+    select_windows_codex_aumid_for_executable(&candidates, executable)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn launch_windows_aumid_with_debug_port(
+    aumid: &str,
+    debug_port: u16,
+) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
+    };
+
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    let result = (|| -> Result<(), String> {
+        let manager: IApplicationActivationManager =
+            unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) }
+                .map_err(|error| format!("codex_aumid_activation_manager_failed: {error}"))?;
+        let arguments = HSTRING::from(format!(
+            "--remote-debugging-port={debug_port} --remote-allow-origins=http://127.0.0.1:{debug_port}"
+        ));
+        unsafe { manager.ActivateApplication(&HSTRING::from(aumid), &arguments, AO_NONE) }
+            .map(|_| ())
+            .map_err(|error| format!("codex_aumid_activation_failed: {error}"))
+    })();
+    if initialized {
+        unsafe { CoUninitialize() };
+    }
+    if result.is_ok() {
+        crate::codex_egress_timezone::mark_codex_timezone_applied();
+    }
+    result
 }
 
 /// 按当前操作系统查找 Codex Desktop 主程序，避免把 CLI 路径混进 Desktop/CDP 解锁链路。
@@ -1929,14 +2231,7 @@ fn is_codex_desktop_executable_path(path: &Path) -> bool {
     if name == "Codex.exe" {
         return true;
     }
-    path.ancestors().any(|ancestor| {
-        ancestor
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name.starts_with("OpenAI.Codex_") || name.starts_with("OpenAI.Codex.Preview_")
-            })
-    })
+    is_windows_msix_codex_executable(path)
 }
 
 /// macOS 统一壳可能叫 Codex 或 ChatGPT；必须回到 bundle 元数据校验身份与实际主程序。
@@ -4176,6 +4471,206 @@ JSON.stringify({{ firstCount, secondCount, patched }});
                 .map(|target| target.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["codex-main", "codex-dialog"]
+        );
+    }
+
+    #[test]
+    fn windows_msix_launch_uses_aumid_only_without_timezone_override() {
+        let stable_msix = PathBuf::from(r"C:\Program Files\WindowsApps")
+            .join("OpenAI.Codex_26.1209.2433.0_x64__2p2nqsd0c76g0")
+            .join("app")
+            .join("ChatGPT.exe");
+        let newer_msix = PathBuf::from(r"C:\Program Files\WindowsApps")
+            .join("OpenAI.Codex_26.1215.1000.0_x64__2p2nqsd0c76g0")
+            .join("app")
+            .join("ChatGPT.exe");
+        let preview_msix = PathBuf::from(r"C:\Program Files\WindowsApps")
+            .join("OpenAI.Codex.Preview_26.1210.100.0_x64__2p2nqsd0c76g0")
+            .join("app")
+            .join("ChatGPT.exe");
+        let standalone = PathBuf::from(r"C:\Apps\Codex\Codex.exe");
+
+        assert!(is_windows_msix_codex_executable(&stable_msix));
+        assert!(is_windows_msix_codex_executable(&preview_msix));
+        assert!(!is_windows_msix_codex_executable(&standalone));
+
+        assert!(should_use_windows_aumid_launch(&stable_msix, None));
+        assert!(!should_use_windows_aumid_launch(&stable_msix, Some("UTC")));
+        assert!(!should_use_windows_aumid_launch(&standalone, None));
+
+        let candidates = vec![
+            "OpenAI.Codex.Preview_2p2nqsd0c76g0!App".to_string(),
+            "OpenAI.Codex_2p2nqsd0c76g0!App".to_string(),
+        ];
+        assert_eq!(
+            select_windows_codex_aumid_for_executable(&candidates, &stable_msix).as_deref(),
+            Some("OpenAI.Codex_2p2nqsd0c76g0!App")
+        );
+        assert_eq!(
+            select_windows_codex_aumid_for_executable(&candidates, &preview_msix).as_deref(),
+            Some("OpenAI.Codex.Preview_2p2nqsd0c76g0!App")
+        );
+
+        assert_eq!(
+            prefer_platform_or_remembered_executable(
+                Some(stable_msix.clone()),
+                Some(newer_msix.clone())
+            ),
+            Some(newer_msix)
+        );
+        assert_eq!(
+            prefer_platform_or_remembered_executable(Some(standalone.clone()), Some(stable_msix)),
+            Some(standalone)
+        );
+    }
+
+    #[test]
+    fn rspack_module_discovery_finds_local_catalog_and_patches_prototypes_without_touching_rpc_stubs() {
+        let runtime = rquickjs::Runtime::new().expect("create JavaScript runtime");
+        let context = rquickjs::Context::full(&runtime).expect("create JavaScript context");
+        let script = format!(
+            r#"
+const payload = {{
+  defaultModel: "gpt-6.2-sol",
+  modelProvider: "codex_model_router_v2",
+  modelNames: ["gpt-6.2-sol", "gpt-6-luna"],
+  models: [{{ model: "gpt-6.2-sol", hidden: false }}],
+}};
+const state = {{ payload, failures: [] }};
+const recordFailure = (err) => state.failures.push(String(err?.message || err));
+{}
+{}
+{}
+{}
+const isModelListMethod = (method) => method === "model/list" || method === "list-models-for-host";
+const patchModelListResult = (result) => patchModelContainer(result) || (Array.isArray(result?.data) && patchModelArray(result.data, true));
+const patchAppServerResult = (method, result) => {{
+  if (isModelListMethod(method)) patchModelListResult(result);
+  return result;
+}};
+{}
+const looksLikeAppServerRequestClient = (value) => Boolean(
+  value
+  && !isCapnWebRpcStub(value)
+  && typeof value.sendRequest === "function"
+  && typeof value.getCompatibleThreadSortKey === "function"
+  && typeof value.supportsPaginatedThreadHistory === "function"
+);
+const patchRequestClient = () => false;
+
+class RpcStubProto {{
+  dup() {{ return this; }}
+  onRpcBroken() {{}}
+}}
+const rpcStubProxy = Object.create(RpcStubProto.prototype);
+rpcStubProxy.sendRequest = () => {{ throw new Error("immutable stub"); }};
+rpcStubProxy.supportsPaginatedThreadHistory = () => true;
+rpcStubProxy.refreshRecentConversations = () => {{}};
+Object.freeze(rpcStubProxy);
+
+const recordedCalls = [];
+class AppServerManagerMock {{
+  constructor(tag) {{ this.tag = tag; }}
+  async sendRequest(method, params, options, fourthArg) {{
+    recordedCalls.push({{ tag: this.tag, method, params, options, fourthArg }});
+    if (method === "model/list") {{
+      return {{ data: [{{ model: "gpt-6.2-sol", hidden: true }}] }};
+    }}
+    return {{ ok: true }};
+  }}
+  supportsPaginatedThreadHistory() {{ return true; }}
+  refreshRecentConversations() {{}}
+}}
+
+class HttpClientMock {{
+  async sendRequest() {{ return {{ ok: true }}; }}
+}}
+
+const catalogInstance = {{
+  requestStartupSync: async () => ({{}}),
+  readStatus: async () => ({{ hosts: [{{ hostId: "local", isComplete: true }}] }}),
+}};
+
+const fakeCache = {{
+  stubMod: {{ exports: {{ rpc: rpcStubProxy, appServices: rpcStubProxy }} }},
+  catalogMod: {{ exports: {{ appServices: {{ localThreadCatalog: catalogInstance }} }} }},
+  appMod: {{ exports: {{ O3: AppServerManagerMock, Http: HttpClientMock }} }},
+}};
+
+const foundCatalog = findRspackLocalThreadCatalog(fakeCache);
+const patchedCount = patchRspackAppServerClients(fakeCache);
+const manager = new AppServerManagerMock("live-mgr");
+const http = new HttpClientMock();
+
+Promise.all([
+  manager.sendRequest("thread/list", {{ modelProviders: null, limit: 10 }}, {{ signal: "ok" }}, "arg4"),
+  manager.sendRequest("thread/resume", {{ threadId: "t1", modelProvider: "openai" }}, null, "extra"),
+  manager.sendRequest("model/list", {{}}),
+]).then(([rList, rResume, rModels]) => {{
+  globalThis.__rspackTestResult = JSON.stringify({{
+    foundCatalogMatches: foundCatalog === catalogInstance,
+    patchedCount,
+    secondPatchedCount: patchRspackAppServerClients(fakeCache),
+    httpPatched: Boolean(HttpClientMock.prototype.__ccSwitchModelRequestPatch),
+    stubTouched: Boolean(RpcStubProto.prototype.__ccSwitchModelRequestPatch),
+    failures: state.failures,
+    recordedCalls,
+    rModels,
+  }});
+}});
+"#,
+            model_picker_patch_core_script(),
+            guardian_v2_compatibility_patch_core_script(),
+            app_server_request_normalization_core_script(),
+            "const patchModelContainerFallback = true;",
+            rspack_module_discovery_core_script(),
+        );
+
+        context.with(|ctx| {
+            ctx.eval::<(), _>(script)
+                .expect("start rspack module discovery probe");
+        });
+        while runtime
+            .execute_pending_job()
+            .expect("execute rspack probe job")
+        {}
+        let result: Value = context.with(|ctx| {
+            let json_text: String = ctx
+                .eval("globalThis.__rspackTestResult")
+                .expect("read rspack probe result");
+            serde_json::from_str(&json_text).expect("parse rspack probe result")
+        });
+
+        assert_eq!(result["foundCatalogMatches"], true);
+        assert_eq!(result["patchedCount"], 1);
+        assert_eq!(result["secondPatchedCount"], 1);
+        assert_eq!(result["httpPatched"], false);
+        assert_eq!(result["stubTouched"], false);
+        assert_eq!(result["failures"], json!([]));
+        assert_eq!(result["recordedCalls"][0]["tag"], "live-mgr");
+        assert_eq!(
+            result["recordedCalls"][0]["params"],
+            json!({ "modelProviders": [], "limit": 10 })
+        );
+        assert_eq!(result["recordedCalls"][0]["fourthArg"], "arg4");
+        assert_eq!(
+            result["recordedCalls"][1]["params"],
+            json!({ "threadId": "t1", "modelProvider": "codex_model_router_v2" })
+        );
+        assert_eq!(result["recordedCalls"][1]["fourthArg"], "extra");
+        assert_eq!(
+            result["rModels"]["data"],
+            json!([
+                { "model": "gpt-6.2-sol", "hidden": false },
+                {
+                    "model": "gpt-6-luna",
+                    "id": "gpt-6-luna",
+                    "slug": "gpt-6-luna",
+                    "name": "gpt-6-luna",
+                    "displayName": "gpt-6-luna",
+                    "hidden": false
+                }
+            ])
         );
     }
 }
